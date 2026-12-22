@@ -147,6 +147,27 @@ def ingest_call(
     return result
 
 
+def get_active_call() -> dict[str, Any] | None:
+    """Return the latest RINGING or ANSWERED call payload dict, or ``None``."""
+    call_log = (
+        CallLog.objects.select_related("lead")
+        .filter(status__in=[CallStatus.RINGING, CallStatus.ANSWERED])
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if call_log is None:
+        return None
+
+    metrics = get_call_metrics_for_normalized(call_log.phone)
+    return {
+        "is_new": False,
+        "phone": call_log.phone,
+        "call": call_log,
+        "lead": call_log.lead,
+        "metrics": metrics,
+    }
+
+
 def list_recent_calls(
     *,
     limit: int = _DEFAULT_RECENT_LIMIT,
@@ -168,6 +189,7 @@ __all__ = [
     "acquire_dedup_lock",
     "build_active_call_key",
     "build_dedup_key",
+    "get_active_call",
     "ingest_call",
     "list_recent_calls",
     "release_call_locks",

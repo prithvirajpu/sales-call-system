@@ -12,7 +12,12 @@ from apps.calls.serializers import (
     CallStatusUpdateSerializer,
     serialize_ingest_result,
 )
-from apps.calls.services import ingest_call, list_recent_calls, transition_call_status
+from apps.calls.services import (
+    get_active_call,
+    ingest_call,
+    list_recent_calls,
+    transition_call_status,
+)
 from apps.common.exceptions import ValidationAppError
 
 
@@ -62,6 +67,16 @@ class CallStatusUpdateView(APIView):
         payload = serialize_ingest_result(result)
         payload["previous_status"] = result["previous_status"]
         return Response(payload, status=status.HTTP_200_OK)
+
+
+class ActiveCallView(APIView):
+    """Return the latest RINGING or ANSWERED call payload for /sales hydration, or null."""
+
+    def get(self, request: Request) -> Response:
+        result = get_active_call()
+        if result is None:
+            return Response(None, status=status.HTTP_200_OK)
+        return Response(serialize_ingest_result(result), status=status.HTTP_200_OK)
 
 
 class RecentCallsListView(APIView):

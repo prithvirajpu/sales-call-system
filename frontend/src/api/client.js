@@ -101,3 +101,7 @@ export function updateCallStatus(callId, payload) {
     body: JSON.stringify(payload),
   });
 }
+
+export function fetchActiveCall() {
+  return request("/api/calls/active/");
+}

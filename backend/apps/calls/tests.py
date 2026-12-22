@@ -387,3 +387,62 @@ class CallsAPITests(_RedisCleanupMixin, APITestCase):
             format="json",
         )
         self.assertEqual(r_404.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_active_call_endpoint_returns_latest_ringing_or_answered_or_null(self) -> None:
+        active_url = reverse("calls:active-call")
+
+        empty = self.client.get(active_url)
+        self.assertEqual(empty.status_code, status.HTTP_200_OK)
+        self.assertIsNone(empty.data)
+
+        # First RINGING call
+        r1 = self.client.post(
+            self.webhook_url,
+            {"phone": "9876543210", "handled_by": "Priya Nair"},
+            format="json",
+        )
+        active1 = self.client.get(active_url)
+        self.assertEqual(active1.status_code, status.HTTP_200_OK)
+        self.assertEqual(active1.data["call"]["id"], r1.data["call"]["id"])
+        self.assertEqual(active1.data["status"], "RINGING")
+        self.assertEqual(active1.data["lead"]["id"], self.lead.id)
+        self.assertEqual(active1.data["metrics"]["inbound_count"], 1)
+
+        # Newer RINGING call wins as latest active
+        r2 = self.client.post(
+            self.webhook_url,
+            {"phone": "9900112233", "handled_by": "Amit Deshmukh"},
+            format="json",
+        )
+        active2 = self.client.get(active_url)
+        self.assertEqual(active2.data["call"]["id"], r2.data["call"]["id"])
+        self.assertEqual(active2.data["status"], "RINGING")
+
+        # Transitioning r2 to ANSWERED keeps it active
+        self.client.patch(
+            reverse("calls:call-status-update", kwargs={"call_id": r2.data["call"]["id"]}),
+            {"status": "ANSWERED"},
+            format="json",
+        )
+        active_ans = self.client.get(active_url)
+        self.assertEqual(active_ans.data["call"]["id"], r2.data["call"]["id"])
+        self.assertEqual(active_ans.data["status"], "ANSWERED")
+
+        # Completing r2 falls back to still-RINGING r1
+        self.client.patch(
+            reverse("calls:call-status-update", kwargs={"call_id": r2.data["call"]["id"]}),
+            {"status": "COMPLETED", "duration_sec": 10},
+            format="json",
+        )
+        active_fallback = self.client.get(active_url)
+        self.assertEqual(active_fallback.data["call"]["id"], r1.data["call"]["id"])
+
+        # Rejecting r1 leaves no active calls -> null
+        self.client.patch(
+            reverse("calls:call-status-update", kwargs={"call_id": r1.data["call"]["id"]}),
+            {"status": "REJECTED"},
+            format="json",
+        )
+        after_all = self.client.get(active_url)
+        self.assertEqual(after_all.status_code, status.HTTP_200_OK)
+        self.assertIsNone(after_all.data)
