@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -20,6 +20,8 @@ import QuickCreateLeadModal from "../leads/QuickCreateLeadModal.jsx";
 import CallPopupOverlay from "../screenpop/CallPopupOverlay.jsx";
 
 const MAX_POPUPS = 5;
+const RING_TIMEOUT_MS = 45000;
+const TERMINAL_STATUSES = new Set(["REJECTED", "MISSED", "COMPLETED"]);
 
 export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadingChange }) {
   const [calls, setCalls] = useState([]);
@@ -32,6 +34,29 @@ export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadi
 
   const [createModalPhone, setCreateModalPhone] = useState("");
   const [createModalOpen, setCreateModalOpen] = useState(false);
+
+  // Track active ringing/answered call and ring timeout outside React closure snapshots.
+  const activeCallRef = useRef(null);
+  const ringTimeoutRef = useRef(null);
+
+  const clearRingTimeout = useCallback(() => {
+    if (ringTimeoutRef.current !== null) {
+      window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
+    }
+  }, []);
+
+  const resetActiveCall = useCallback(
+    (targetCallId = null) => {
+      if (targetCallId === null || activeCallRef.current?.id === targetCallId) {
+        clearRingTimeout();
+        activeCallRef.current = null;
+      }
+    },
+    [clearRingTimeout]
+  );
+
+  useEffect(() => clearRingTimeout, [clearRingTimeout]);
 
   const loadRecentCalls = useCallback(
     async ({ silent = false } = {}) => {
@@ -59,40 +84,19 @@ export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadi
     loadRecentCalls();
   }, [loadRecentCalls, refreshSignal]);
 
-  const handleIncomingCall = useCallback(
-    (payload) => {
-      const popupId = payload.call?.id
-        ? `call-${payload.call.id}`
-        : `phone-${payload.phone}-${Date.now()}`;
-
-      setPopups((prev) => {
-        const filtered = prev.filter((item) => item.id !== popupId);
-        return [
-          {
-            ...payload,
-            status: payload.status || payload.call?.status || "RINGING",
-            id: popupId,
-          },
-          ...filtered,
-        ].slice(0, MAX_POPUPS);
-      });
-
-      loadRecentCalls({ silent: true });
-    },
-    [loadRecentCalls]
-  );
-
   const handleCallStatusUpdated = useCallback(
     (payload) => {
       const updatedCall = payload?.call;
       if (!updatedCall) return;
+
+      const nextStatus = payload.status || updatedCall.status;
 
       setPopups((prev) =>
         prev.map((item) =>
           item.call?.id === updatedCall.id
             ? {
                 ...item,
-                status: payload.status || updatedCall.status,
+                status: nextStatus,
                 call: updatedCall,
                 lead: payload.lead ?? item.lead,
                 metrics: payload.metrics ?? item.metrics,
@@ -101,9 +105,76 @@ export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadi
         )
       );
 
+      if (nextStatus === "ANSWERED" && activeCallRef.current?.id === updatedCall.id) {
+        clearRingTimeout();
+        activeCallRef.current = { id: updatedCall.id, status: "ANSWERED" };
+      } else if (TERMINAL_STATUSES.has(nextStatus)) {
+        resetActiveCall(updatedCall.id);
+      }
+
       loadRecentCalls({ silent: true });
     },
-    [loadRecentCalls]
+    [clearRingTimeout, loadRecentCalls, resetActiveCall]
+  );
+
+  const scheduleRingTimeout = useCallback(
+    (callId) => {
+      clearRingTimeout();
+      if (!callId) return;
+      ringTimeoutRef.current = window.setTimeout(async () => {
+        if (
+          activeCallRef.current?.id !== callId ||
+          activeCallRef.current?.status !== "RINGING"
+        ) {
+          return;
+        }
+        ringTimeoutRef.current = null;
+        try {
+          const result = await updateCallStatus(callId, {
+            status: "MISSED",
+            duration_sec: 0,
+          });
+          handleCallStatusUpdated(result);
+        } catch {
+          resetActiveCall(callId);
+        }
+      }, RING_TIMEOUT_MS);
+    },
+    [clearRingTimeout, handleCallStatusUpdated, resetActiveCall]
+  );
+
+  const handleIncomingCall = useCallback(
+    (payload) => {
+      // Never filter incoming rings by pipeline; always surface the newest call cleanly.
+      const callId = payload.call?.id ?? null;
+      const incomingStatus = payload.status || payload.call?.status || "RINGING";
+      const popupId = callId
+        ? `call-${callId}`
+        : `phone-${payload.phone}-${Date.now()}`;
+
+      setPopups((prev) => {
+        // Drop any stale copy of the same callId; keep newest ring at the top of the stack.
+        const filtered = prev.filter(
+          (item) => item.id !== popupId && !(callId && item.call?.id === callId)
+        );
+        return [
+          {
+            ...payload,
+            status: incomingStatus,
+            id: popupId,
+          },
+          ...filtered,
+        ].slice(0, MAX_POPUPS);
+      });
+
+      if (incomingStatus === "RINGING" && callId) {
+        activeCallRef.current = { id: callId, status: "RINGING" };
+        scheduleRingTimeout(callId);
+      }
+
+      loadRecentCalls({ silent: true });
+    },
+    [loadRecentCalls, scheduleRingTimeout]
   );
 
   const { status: socketStatus } = useCallSocket({
@@ -127,12 +198,15 @@ export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadi
         });
         handleCallStatusUpdated(result);
       } catch (err) {
+        if (TERMINAL_STATUSES.has(nextStatus)) {
+          resetActiveCall(callId);
+        }
         setApiError(err.message || `Failed to mark call as ${nextStatus}.`);
       } finally {
         setBusyCallId(null);
       }
     },
-    [handleCallStatusUpdated]
+    [handleCallStatusUpdated, resetActiveCall]
   );
 
   const handleAcceptCall = useCallback(
@@ -154,13 +228,23 @@ export default function SalesView({ refreshSignal, onSocketStatusChange, onLoadi
     [runTransition]
   );
 
-  const handleDismissPopup = useCallback((id) => {
-    setPopups((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const handleDismissPopup = useCallback(
+    (id) => {
+      setPopups((prev) => {
+        const target = prev.find((item) => item.id === id);
+        if (target?.call?.id && activeCallRef.current?.id === target.call.id) {
+          resetActiveCall(target.call.id);
+        }
+        return prev.filter((item) => item.id !== id);
+      });
+    },
+    [resetActiveCall]
+  );
 
   const handleDismissAll = useCallback(() => {
+    resetActiveCall(null);
     setPopups([]);
-  }, []);
+  }, [resetActiveCall]);
 
   const handleOpenCreateModal = useCallback((phone) => {
     setCreateModalPhone(phone);

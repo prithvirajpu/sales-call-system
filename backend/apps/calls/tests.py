@@ -1,4 +1,4 @@
-"""Tests for CallLog model, Redis dedup ingest service, metrics aggregation, and APIs."""
+"""Tests for CallLog model, Redis dedup/lifecycle locks, metrics, and APIs."""
 
 import redis
 from django.conf import settings
@@ -7,12 +7,14 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from apps.calls.models import CallDirection, CallLog
+from apps.calls.models import CallDirection, CallLog, CallStatus
 from apps.calls.services import (
+    build_active_call_key,
     build_dedup_key,
     get_call_metrics,
     ingest_call,
     list_recent_calls,
+    transition_call_status,
 )
 from apps.common.exceptions import ValidationAppError
 from apps.leads.models import LeadPipeline
@@ -20,15 +22,16 @@ from apps.leads.services import create_or_get_lead
 
 
 class _RedisCleanupMixin:
-    def _clear_dedup_keys(self) -> None:
+    def _clear_call_keys(self) -> None:
         client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
-        for key in client.scan_iter(match="calls:dedup:*"):
-            client.delete(key)
+        for pattern in ("calls:dedup:*", "calls:active:*"):
+            for key in client.scan_iter(match=pattern):
+                client.delete(key)
 
 
 class CallMetricsAndIngestServiceTests(_RedisCleanupMixin, TestCase):
     def setUp(self) -> None:
-        self._clear_dedup_keys()
+        self._clear_call_keys()
         self.lead, _ = create_or_get_lead(
             phone="9876543210",
             full_name="Aarav Sharma",
@@ -36,9 +39,16 @@ class CallMetricsAndIngestServiceTests(_RedisCleanupMixin, TestCase):
             pipeline=LeadPipeline.WEBINAR,
             assigned_rep="Priya Nair",
         )
+        self.meta_lead, _ = create_or_get_lead(
+            phone="9900112233",
+            full_name="Siddharth Joshi",
+            location="Pune",
+            pipeline=LeadPipeline.META_ADS,
+            assigned_rep="Amit Deshmukh",
+        )
 
     def tearDown(self) -> None:
-        self._clear_dedup_keys()
+        self._clear_call_keys()
 
     def test_composite_index_exists(self) -> None:
         index_fields = [idx.fields for idx in CallLog._meta.indexes]
@@ -79,54 +89,96 @@ class CallMetricsAndIngestServiceTests(_RedisCleanupMixin, TestCase):
         self.assertEqual(metrics["last_call_at"], last_call.created_at)
         self.assertEqual(metrics["last_handled_by"], "Neha Kapoor")
 
-    def test_ingest_call_deduplicates_rapid_duplicate_webhook_in_redis(self) -> None:
-        first = ingest_call(
-            phone="098765-43210",
-            direction=CallDirection.INBOUND,
-            handled_by="Priya Nair",
-            duration_sec=60,
-        )
+    def test_ingest_call_deduplicates_by_normalized_phone_and_logs(self) -> None:
+        with self.assertLogs("apps.calls.services.call_ingest_service", level="INFO") as logs:
+            first = ingest_call(
+                phone="098765-43210",
+                direction=CallDirection.INBOUND,
+                handled_by="Priya Nair",
+                duration_sec=60,
+            )
+            # Rapid duplicate hit with different format and rep shares phone-scoped dedup key.
+            duplicate = ingest_call(
+                phone="+91 98765 43210",
+                direction=CallDirection.INBOUND,
+                handled_by="Rohan Kulkarni",
+                duration_sec=60,
+            )
+
         self.assertTrue(first["is_new"])
         self.assertEqual(first["phone"], "+919876543210")
         self.assertEqual(first["lead"].id, self.lead.id)
         self.assertEqual(first["metrics"]["inbound_count"], 1)
-        self.assertEqual(CallLog.objects.count(), 1)
-
-        # Rapid duplicate hit with differently formatted phone and same rep.
-        duplicate = ingest_call(
-            phone="+91 98765 43210",
-            direction=CallDirection.INBOUND,
-            handled_by="priya nair",
-            duration_sec=60,
-        )
         self.assertFalse(duplicate["is_new"])
         self.assertEqual(duplicate["call"].id, first["call"].id)
         self.assertEqual(duplicate["metrics"]["inbound_count"], 1)
         self.assertEqual(CallLog.objects.count(), 1)
 
-        # Verify TTL is actually set on the Redis key.
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("Call webhook broadcasted", joined_logs)
+        self.assertIn("Call webhook deduplicated", joined_logs)
+
+        # Verify phone-scoped dedup key TTL and active-call lock exist in Redis.
         client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
-        key = build_dedup_key("+919876543210", CallDirection.INBOUND, "Priya Nair")
-        ttl = client.ttl(key)
+        dedup_key = build_dedup_key("+919876543210")
+        active_key = build_active_call_key("+919876543210")
+        ttl = client.ttl(dedup_key)
+        self.assertEqual(dedup_key, "calls:dedup:+919876543210")
         self.assertGreater(ttl, 0)
         self.assertLessEqual(ttl, settings.CALL_DEDUP_TTL_SECONDS)
+        self.assertEqual(client.get(active_key), str(first["call"].id))
 
-        # Different rep or different direction is allowed immediately.
-        diff_rep = ingest_call(
-            phone="9876543210",
-            direction=CallDirection.INBOUND,
-            handled_by="Rohan Kulkarni",
-        )
+        # Outbound follow-up bypasses inbound dedup key immediately.
         outbound = ingest_call(
             phone="9876543210",
             direction=CallDirection.OUTBOUND,
             handled_by="Priya Nair",
         )
-        self.assertTrue(diff_rep["is_new"])
         self.assertTrue(outbound["is_new"])
-        self.assertEqual(CallLog.objects.count(), 3)
-        self.assertEqual(outbound["metrics"]["inbound_count"], 2)
+        self.assertEqual(CallLog.objects.count(), 2)
+        self.assertEqual(outbound["metrics"]["inbound_count"], 1)
         self.assertEqual(outbound["metrics"]["outbound_count"], 1)
+
+    def test_reject_and_end_release_locks_for_back_to_back_calls(self) -> None:
+        client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+        # Call #1 (WEBINAR) -> REJECTED releases dedup + active locks immediately.
+        first = ingest_call(
+            phone="+91 98765 43210",
+            direction=CallDirection.INBOUND,
+            handled_by="Priya Nair",
+        )
+        self.assertTrue(first["is_new"])
+        self.assertTrue(client.exists(build_active_call_key("+919876543210")))
+
+        transition_call_status(first["call"].id, CallStatus.REJECTED)
+        self.assertFalse(client.exists(build_dedup_key("+919876543210")))
+        self.assertFalse(client.exists(build_active_call_key("+919876543210")))
+
+        # Immediate Call #2 (META_ADS, different pipeline) succeeds without waiting for TTL.
+        second = ingest_call(
+            phone="9900112233",
+            direction=CallDirection.INBOUND,
+            handled_by="Amit Deshmukh",
+        )
+        self.assertTrue(second["is_new"])
+        self.assertEqual(second["lead"].pipeline, LeadPipeline.META_ADS)
+
+        # Immediate re-dial on Call #1's phone also succeeds because lock was released on reject.
+        redial = ingest_call(
+            phone="9876543210",
+            direction=CallDirection.INBOUND,
+            handled_by="Priya Nair",
+        )
+        self.assertTrue(redial["is_new"])
+        self.assertNotEqual(redial["call"].id, first["call"].id)
+
+        # Completing Call #2 releases its locks too.
+        transition_call_status(second["call"].id, CallStatus.ANSWERED)
+        self.assertTrue(client.exists(build_active_call_key("+919900112233")))
+        transition_call_status(second["call"].id, CallStatus.COMPLETED, duration_sec=25)
+        self.assertFalse(client.exists(build_dedup_key("+919900112233")))
+        self.assertFalse(client.exists(build_active_call_key("+919900112233")))
 
     def test_ingest_call_unknown_phone_and_validation(self) -> None:
         result = ingest_call(
@@ -162,7 +214,7 @@ class CallMetricsAndIngestServiceTests(_RedisCleanupMixin, TestCase):
 
 class CallsAPITests(_RedisCleanupMixin, APITestCase):
     def setUp(self) -> None:
-        self._clear_dedup_keys()
+        self._clear_call_keys()
         self.webhook_url = reverse("calls:incoming-call-webhook")
         self.outbound_url = reverse("calls:outbound-call-create")
         self.recent_url = reverse("calls:recent-calls-list")
@@ -175,7 +227,7 @@ class CallsAPITests(_RedisCleanupMixin, APITestCase):
         )
 
     def tearDown(self) -> None:
-        self._clear_dedup_keys()
+        self._clear_call_keys()
 
     def test_incoming_webhook_creates_and_deduplicates(self) -> None:
         payload = {"phone": "098765-43210", "handled_by": "Priya Nair", "duration_sec": 35}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   PhoneCall,
   PhoneOff,
@@ -25,6 +25,11 @@ export default function CallerView({ onSocketStatusChange }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
+  const activeCallIdRef = useRef(null);
+  useEffect(() => {
+    activeCallIdRef.current = activeCall?.id ?? null;
+  }, [activeCall?.id]);
+
   const callStatus = activeCall?.status || "IDLE";
   const isActive = ACTIVE_STATUSES.has(callStatus);
   const statusMeta = getCallStatusMeta(callStatus);
@@ -33,25 +38,26 @@ export default function CallerView({ onSocketStatusChange }) {
   const handleStatusUpdated = useCallback((payload) => {
     const incomingCall = payload?.call;
     if (!incomingCall) return;
+    if (activeCallIdRef.current !== incomingCall.id) return;
 
+    const nextStatus = payload.status || incomingCall.status;
     setActiveCall((prev) => {
-      if (!prev) return prev;
-      if (prev.id !== incomingCall.id) return prev;
+      if (!prev || prev.id !== incomingCall.id) return prev;
       return {
         ...prev,
-        status: payload.status || incomingCall.status,
+        status: nextStatus,
         handled_by: incomingCall.handled_by || prev.handled_by,
         duration_sec: incomingCall.duration_sec ?? prev.duration_sec,
       };
     });
 
-    if (payload.status === "ANSWERED") {
+    if (nextStatus === "ANSWERED") {
       setFeedback({ tone: "ok", text: `Connected with ${incomingCall.handled_by || "Sales Rep"}.` });
-    } else if (payload.status === "REJECTED") {
+    } else if (nextStatus === "REJECTED") {
       setFeedback({ tone: "error", text: "Call was rejected by the salesperson." });
-    } else if (payload.status === "MISSED") {
+    } else if (nextStatus === "MISSED") {
       setFeedback({ tone: "warn", text: "Call ended before it was answered." });
-    } else if (payload.status === "COMPLETED") {
+    } else if (nextStatus === "COMPLETED") {
       setFeedback({
         tone: "ok",
         text: `Call completed (${formatDuration(incomingCall.duration_sec ?? 0)}).`,

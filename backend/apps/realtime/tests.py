@@ -26,6 +26,11 @@ class ASGIRoutingTests(SimpleTestCase):
         self.assertIn("http", asgi_application.application_mapping)
         self.assertIn("websocket", asgi_application.application_mapping)
 
+    def test_redis_channel_layer_disables_socket_timeout(self) -> None:
+        hosts = settings.CHANNEL_LAYERS["default"]["CONFIG"]["hosts"]
+        self.assertTrue(hosts)
+        self.assertIsNone(hosts[0].get("socket_timeout"))
+
 
 class BroadcasterUnitTests(SimpleTestCase):
     def test_broadcast_incoming_call_sends_to_calls_console_group(self) -> None:
@@ -106,6 +111,35 @@ class CallsConsoleConsumerTests(TestCase):
         self.assertEqual(
             status_event,
             {"type": "call_status_updated", "payload": status_payload},
+        )
+
+        # Reject and Completed broadcasts must NOT disconnect the /sales socket.
+        reject_payload = {
+            "phone": "+919820112233",
+            "status": "REJECTED",
+            "previous_status": "RINGING",
+        }
+        await sync_to_async(broadcast_call_status)(reject_payload)
+        self.assertEqual(
+            await communicator.receive_json_from(timeout=3),
+            {"type": "call_status_updated", "payload": reject_payload},
+        )
+
+        # Heartbeat works without dropping connection.
+        await communicator.send_json_to({"type": "ping"})
+        self.assertEqual(await communicator.receive_json_from(timeout=3), {"type": "pong"})
+
+        # Second incoming call with a different pipeline arrives on the same socket.
+        second_call = {
+            "is_new": True,
+            "phone": "+919900112233",
+            "status": "RINGING",
+            "lead": {"pipeline": "META_ADS"},
+        }
+        await sync_to_async(broadcast_incoming_call)(second_call)
+        self.assertEqual(
+            await communicator.receive_json_from(timeout=3),
+            {"type": "incoming_call", "payload": second_call},
         )
 
         await communicator.disconnect()

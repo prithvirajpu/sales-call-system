@@ -3,6 +3,7 @@ import { WS_BASE_URL } from "../api/client.js";
 
 const INITIAL_RETRY_MS = 1000;
 const MAX_RETRY_MS = 15000;
+const HEARTBEAT_INTERVAL_MS = 25000;
 
 export function useCallSocket({
   onIncomingCall,
@@ -13,10 +14,16 @@ export function useCallSocket({
   const [lastEventAt, setLastEventAt] = useState(null);
 
   const incomingRef = useRef(onIncomingCall);
-  incomingRef.current = onIncomingCall;
-
   const statusRef = useRef(onCallStatusUpdated);
-  statusRef.current = onCallStatusUpdated;
+
+  // Sync latest handlers via effects so the WebSocket listener never holds stale closures.
+  useEffect(() => {
+    incomingRef.current = onIncomingCall;
+  }, [onIncomingCall]);
+
+  useEffect(() => {
+    statusRef.current = onCallStatusUpdated;
+  }, [onCallStatusUpdated]);
 
   useEffect(() => {
     if (!enabled) {
@@ -26,13 +33,22 @@ export function useCallSocket({
 
     let socket = null;
     let reconnectTimer = null;
+    let heartbeatTimer = null;
     let retryDelay = INITIAL_RETRY_MS;
     let disposed = false;
     let hasConnectedOnce = false;
 
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
     const connect = () => {
       if (disposed) return;
 
+      clearHeartbeat();
       setStatus(hasConnectedOnce ? "reconnecting" : "connecting");
       const url = `${WS_BASE_URL}/ws/calls/`;
 
@@ -51,6 +67,16 @@ export function useCallSocket({
         hasConnectedOnce = true;
         retryDelay = INITIAL_RETRY_MS;
         setStatus("open");
+
+        heartbeatTimer = window.setInterval(() => {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            try {
+              socket.send(JSON.stringify({ type: "ping" }));
+            } catch {
+              // Connection teardown handled by onclose.
+            }
+          }
+        }, HEARTBEAT_INTERVAL_MS);
       };
 
       socket.onmessage = (event) => {
@@ -62,12 +88,24 @@ export function useCallSocket({
           return;
         }
 
+        if (data?.type === "connection_ack" || data?.type === "pong") {
+          return;
+        }
+
         if (data?.type === "incoming_call" && data?.payload) {
           setLastEventAt(new Date().toISOString());
-          incomingRef.current?.(data.payload);
+          try {
+            incomingRef.current?.(data.payload);
+          } catch (err) {
+            console.error("useCallSocket onIncomingCall error:", err);
+          }
         } else if (data?.type === "call_status_updated" && data?.payload) {
           setLastEventAt(new Date().toISOString());
-          statusRef.current?.(data.payload);
+          try {
+            statusRef.current?.(data.payload);
+          } catch (err) {
+            console.error("useCallSocket onCallStatusUpdated error:", err);
+          }
         }
       };
 
@@ -76,6 +114,7 @@ export function useCallSocket({
       };
 
       socket.onclose = () => {
+        clearHeartbeat();
         if (disposed) return;
         scheduleReconnect();
       };
@@ -94,6 +133,7 @@ export function useCallSocket({
 
     return () => {
       disposed = true;
+      clearHeartbeat();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
