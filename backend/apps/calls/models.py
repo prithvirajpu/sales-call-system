@@ -10,8 +10,18 @@ class CallDirection(models.TextChoices):
     OUTBOUND = "OUTBOUND", "Outbound"
 
 
+class CallStatus(models.TextChoices):
+    """Lifecycle status of a call synced across caller and salesperson views."""
+
+    RINGING = "RINGING", "Ringing"
+    ANSWERED = "ANSWERED", "Answered"
+    REJECTED = "REJECTED", "Rejected"
+    MISSED = "MISSED", "Missed"
+    COMPLETED = "COMPLETED", "Completed"
+
+
 class CallLog(models.Model):
-    """Immutable log record for an inbound or outbound call."""
+    """Log record for an inbound or outbound call and its lifecycle status."""
 
     lead = models.ForeignKey(
         "leads.Lead",
@@ -26,9 +36,16 @@ class CallLog(models.Model):
         choices=CallDirection.choices,
         db_index=True,
     )
+    status = models.CharField(
+        max_length=16,
+        choices=CallStatus.choices,
+        default=CallStatus.RINGING,
+        db_index=True,
+    )
     handled_by = models.CharField(max_length=150, blank=True, default="")
     duration_sec = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -40,4 +57,4 @@ class CallLog(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f"{self.direction} {self.phone} ({self.created_at:%Y-%m-%d %H:%M:%S})"
+        return f"{self.direction} [{self.status}] {self.phone} ({self.created_at:%Y-%m-%d %H:%M:%S})"

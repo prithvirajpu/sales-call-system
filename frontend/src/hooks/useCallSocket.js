@@ -4,12 +4,19 @@ import { WS_BASE_URL } from "../api/client.js";
 const INITIAL_RETRY_MS = 1000;
 const MAX_RETRY_MS = 15000;
 
-export function useCallSocket({ onIncomingCall, enabled = true } = {}) {
+export function useCallSocket({
+  onIncomingCall,
+  onCallStatusUpdated,
+  enabled = true,
+} = {}) {
   const [status, setStatus] = useState(enabled ? "connecting" : "closed");
   const [lastEventAt, setLastEventAt] = useState(null);
 
-  const callbackRef = useRef(onIncomingCall);
-  callbackRef.current = onIncomingCall;
+  const incomingRef = useRef(onIncomingCall);
+  incomingRef.current = onIncomingCall;
+
+  const statusRef = useRef(onCallStatusUpdated);
+  statusRef.current = onCallStatusUpdated;
 
   useEffect(() => {
     if (!enabled) {
@@ -57,7 +64,10 @@ export function useCallSocket({ onIncomingCall, enabled = true } = {}) {
 
         if (data?.type === "incoming_call" && data?.payload) {
           setLastEventAt(new Date().toISOString());
-          callbackRef.current?.(data.payload);
+          incomingRef.current?.(data.payload);
+        } else if (data?.type === "call_status_updated" && data?.payload) {
+          setLastEventAt(new Date().toISOString());
+          statusRef.current?.(data.payload);
         }
       };
 

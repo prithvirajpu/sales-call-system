@@ -254,3 +254,84 @@ class CallsAPITests(_RedisCleanupMixin, APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("error", resp.data)
         self.assertIn("phone", resp.data["error"]["details"])
+
+    def test_call_status_transitions_answer_complete_reject_missed_and_conflict(self) -> None:
+        r_in = self.client.post(
+            self.webhook_url,
+            {"phone": "9876543210", "handled_by": "Priya Nair"},
+            format="json",
+        )
+        self.assertEqual(r_in.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_in.data["status"], "RINGING")
+        self.assertEqual(r_in.data["call"]["status"], "RINGING")
+        call_id = r_in.data["call"]["id"]
+
+        status_url = reverse("calls:call-status-update", kwargs={"call_id": call_id})
+
+        # Accept call: RINGING -> ANSWERED
+        r_ans = self.client.patch(
+            status_url,
+            {"status": "ANSWERED", "handled_by": "Rohan Kulkarni"},
+            format="json",
+        )
+        self.assertEqual(r_ans.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_ans.data["previous_status"], "RINGING")
+        self.assertEqual(r_ans.data["status"], "ANSWERED")
+        self.assertEqual(r_ans.data["call"]["handled_by"], "Rohan Kulkarni")
+
+        # End call: ANSWERED -> COMPLETED
+        r_done = self.client.patch(
+            status_url,
+            {"status": "COMPLETED", "duration_sec": 84},
+            format="json",
+        )
+        self.assertEqual(r_done.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_done.data["previous_status"], "ANSWERED")
+        self.assertEqual(r_done.data["status"], "COMPLETED")
+        self.assertEqual(r_done.data["call"]["duration_sec"], 84)
+
+        # Idempotent same-status update succeeds cleanly.
+        r_same = self.client.patch(status_url, {"status": "COMPLETED"}, format="json")
+        self.assertEqual(r_same.status_code, status.HTTP_200_OK)
+
+        # Invalid transition from terminal state returns 409 conflict.
+        r_bad = self.client.patch(status_url, {"status": "ANSWERED"}, format="json")
+        self.assertEqual(r_bad.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(r_bad.data["error"]["code"], "invalid_transition")
+
+        # Outbound call defaults to COMPLETED.
+        r_out = self.client.post(
+            self.outbound_url,
+            {"phone": "9876543210", "handled_by": "Priya Nair", "duration_sec": 12},
+            format="json",
+        )
+        self.assertEqual(r_out.data["status"], "COMPLETED")
+
+        # Reject and Missed transitions on fresh ringing calls.
+        r_rej_in = self.client.post(
+            self.webhook_url,
+            {"phone": "9811122334", "handled_by": "Rep A"},
+            format="json",
+        )
+        rej_url = reverse("calls:call-status-update", kwargs={"call_id": r_rej_in.data["call"]["id"]})
+        r_rej = self.client.patch(rej_url, {"status": "REJECTED"}, format="json")
+        self.assertEqual(r_rej.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_rej.data["status"], "REJECTED")
+
+        r_miss_in = self.client.post(
+            self.webhook_url,
+            {"phone": "9820112233", "handled_by": "Rep B"},
+            format="json",
+        )
+        miss_url = reverse("calls:call-status-update", kwargs={"call_id": r_miss_in.data["call"]["id"]})
+        r_miss = self.client.patch(miss_url, {"status": "MISSED"}, format="json")
+        self.assertEqual(r_miss.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_miss.data["status"], "MISSED")
+
+        # Missing call returns 404.
+        r_404 = self.client.patch(
+            reverse("calls:call-status-update", kwargs={"call_id": 999999}),
+            {"status": "ANSWERED"},
+            format="json",
+        )
+        self.assertEqual(r_404.status_code, status.HTTP_404_NOT_FOUND)

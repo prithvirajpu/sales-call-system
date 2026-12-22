@@ -10,12 +10,12 @@ from channels.layers import get_channel_layer
 from apps.realtime.consumers import CALLS_CONSOLE_GROUP
 
 
-def broadcast_incoming_call(
+def _send_group_event(
+    event_type: str,
     payload: dict[str, Any],
     *,
     channel_layer: Any = None,
 ) -> None:
-    """Publish an ``incoming_call`` event to the ``calls_console`` group."""
     layer = channel_layer if channel_layer is not None else get_channel_layer()
     if layer is None:
         raise RuntimeError("Django Channels layer is not configured.")
@@ -23,7 +23,25 @@ def broadcast_incoming_call(
     async_to_sync(layer.group_send)(
         CALLS_CONSOLE_GROUP,
         {
-            "type": "incoming_call",
+            "type": event_type,
             "payload": payload,
         },
     )
+
+
+def broadcast_incoming_call(
+    payload: dict[str, Any],
+    *,
+    channel_layer: Any = None,
+) -> None:
+    """Publish an ``incoming_call`` event to the ``calls_console`` group."""
+    _send_group_event("incoming_call", payload, channel_layer=channel_layer)
+
+
+def broadcast_call_status(
+    payload: dict[str, Any],
+    *,
+    channel_layer: Any = None,
+) -> None:
+    """Publish a ``call_status_updated`` event to the ``calls_console`` group."""
+    _send_group_event("call_status_updated", payload, channel_layer=channel_layer)

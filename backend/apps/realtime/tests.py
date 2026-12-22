@@ -16,7 +16,7 @@ from apps.leads.models import LeadPipeline
 from apps.leads.services import create_or_get_lead
 from apps.realtime.consumers import CALLS_CONSOLE_GROUP
 from apps.realtime.routing import websocket_urlpatterns
-from apps.realtime.services import broadcast_incoming_call
+from apps.realtime.services import broadcast_call_status, broadcast_incoming_call
 from config.asgi import application as asgi_application
 
 
@@ -94,6 +94,19 @@ class CallsConsoleConsumerTests(TestCase):
 
         event = await communicator.receive_json_from(timeout=3)
         self.assertEqual(event, {"type": "incoming_call", "payload": payload})
+
+        status_payload = {
+            "phone": "+919820112233",
+            "status": "ANSWERED",
+            "previous_status": "RINGING",
+        }
+        await sync_to_async(broadcast_call_status)(status_payload)
+
+        status_event = await communicator.receive_json_from(timeout=3)
+        self.assertEqual(
+            status_event,
+            {"type": "call_status_updated", "payload": status_payload},
+        )
 
         await communicator.disconnect()
 
@@ -181,3 +194,34 @@ class IngestBroadcastIntegrationTests(APITestCase):
         self.assertEqual(payload["phone"], "+919999900002")
         self.assertIsNone(payload["lead"])
         self.assertEqual(payload["metrics"]["inbound_count"], 1)
+
+    @patch("apps.realtime.services.broadcast_call_status")
+    def test_status_transition_broadcasts_call_status_updated(
+        self,
+        mock_status_broadcast: MagicMock,
+    ) -> None:
+        r_in = self.client.post(
+            self.webhook_url,
+            {"phone": "9876543210", "handled_by": "Priya Nair"},
+            format="json",
+        )
+        call_id = r_in.data["call"]["id"]
+        status_url = reverse("calls:call-status-update", kwargs={"call_id": call_id})
+
+        r_ans = self.client.patch(
+            status_url,
+            {"status": "ANSWERED", "handled_by": "Rohan Kulkarni"},
+            format="json",
+        )
+        self.assertEqual(r_ans.status_code, status.HTTP_200_OK)
+        mock_status_broadcast.assert_called_once()
+        payload = mock_status_broadcast.call_args.args[0]
+        self.assertEqual(payload["status"], "ANSWERED")
+        self.assertEqual(payload["previous_status"], "RINGING")
+        self.assertEqual(payload["call"]["id"], call_id)
+        self.assertEqual(payload["call"]["handled_by"], "Rohan Kulkarni")
+
+        # Repeated identical status must NOT broadcast again.
+        r_same = self.client.patch(status_url, {"status": "ANSWERED"}, format="json")
+        self.assertEqual(r_same.status_code, status.HTTP_200_OK)
+        self.assertEqual(mock_status_broadcast.call_count, 1)

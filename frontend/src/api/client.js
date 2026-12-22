@@ -94,3 +94,10 @@ export function triggerIncomingCallWebhook(payload) {
     body: JSON.stringify(payload),
   });
 }
+
+export function updateCallStatus(callId, payload) {
+  return request(`/api/calls/${callId}/status/`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}

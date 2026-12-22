@@ -1,4 +1,4 @@
-"""DRF API views for incoming webhooks, outbound call logging, and recent calls."""
+"""DRF API views for webhooks, call logging, status transitions, and recent calls."""
 
 from rest_framework import status
 from rest_framework.request import Request
@@ -9,9 +9,10 @@ from apps.calls.models import CallDirection
 from apps.calls.serializers import (
     CallIngestInputSerializer,
     CallLogSerializer,
+    CallStatusUpdateSerializer,
     serialize_ingest_result,
 )
-from apps.calls.services import ingest_call, list_recent_calls
+from apps.calls.services import ingest_call, list_recent_calls, transition_call_status
 from apps.common.exceptions import ValidationAppError
 
 
@@ -43,6 +44,24 @@ class OutboundCallCreateView(APIView):
         )
         http_status = status.HTTP_201_CREATED if result["is_new"] else status.HTTP_200_OK
         return Response(serialize_ingest_result(result), status=http_status)
+
+
+class CallStatusUpdateView(APIView):
+    """Transition call status (ANSWERED, REJECTED, MISSED, COMPLETED) and broadcast."""
+
+    def patch(self, request: Request, call_id: int) -> Response:
+        serializer = CallStatusUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = transition_call_status(
+            call_id,
+            serializer.validated_data["status"],
+            handled_by=serializer.validated_data.get("handled_by"),
+            duration_sec=serializer.validated_data.get("duration_sec"),
+        )
+        payload = serialize_ingest_result(result)
+        payload["previous_status"] = result["previous_status"]
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class RecentCallsListView(APIView):

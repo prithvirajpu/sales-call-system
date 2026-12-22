@@ -6,7 +6,7 @@ CALLS_CONSOLE_GROUP = "calls_console"
 
 
 class CallsConsoleConsumer(AsyncJsonWebsocketConsumer):
-    """WebSocket consumer broadcasting incoming call events to console clients."""
+    """WebSocket consumer broadcasting call events and status transitions."""
 
     async def connect(self) -> None:
         if self.channel_layer is not None:
@@ -25,10 +25,19 @@ class CallsConsoleConsumer(AsyncJsonWebsocketConsumer):
             await self.channel_layer.group_discard(CALLS_CONSOLE_GROUP, self.channel_name)
 
     async def incoming_call(self, event: dict) -> None:
-        """Forward ``incoming_call`` group events to the connected client."""
+        """Forward ``incoming_call`` group events to connected clients."""
         await self.send_json(
             {
                 "type": "incoming_call",
+                "payload": event["payload"],
+            }
+        )
+
+    async def call_status_updated(self, event: dict) -> None:
+        """Forward ``call_status_updated`` group events to connected clients."""
+        await self.send_json(
+            {
+                "type": "call_status_updated",
                 "payload": event["payload"],
             }
         )
