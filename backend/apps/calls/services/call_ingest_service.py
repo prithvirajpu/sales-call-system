@@ -111,13 +111,21 @@ def ingest_call(
         )
 
     metrics = get_call_metrics_for_normalized(normalized_phone)
-    return {
+    result = {
         "is_new": is_new,
         "phone": normalized_phone,
         "call": call_log,
         "lead": lead,
         "metrics": metrics,
     }
+
+    if is_new and validated_direction == CallDirection.INBOUND:
+        from apps.calls.serializers import serialize_ingest_result
+        from apps.realtime.services import broadcast_incoming_call
+
+        broadcast_incoming_call(serialize_ingest_result(result))
+
+    return result
 
 
 def list_recent_calls(

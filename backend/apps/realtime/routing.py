@@ -1,3 +1,9 @@
-"""WebSocket URL routing for Django Channels. Business routes are not wired yet."""
+"""WebSocket URL routing for Django Channels."""
 
-websocket_urlpatterns = []
+from django.urls import path
+
+from apps.realtime.consumers import CallsConsoleConsumer
+
+websocket_urlpatterns = [
+    path("ws/calls/", CallsConsoleConsumer.as_asgi()),
+]
