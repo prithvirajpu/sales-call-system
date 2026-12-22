@@ -99,12 +99,15 @@ DATABASES = {
     }
 }
 
-# Channels (Redis)
+# Redis / Channels
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+CALL_DEDUP_TTL_SECONDS = int(os.getenv("CALL_DEDUP_TTL_SECONDS", "3"))
+
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [os.getenv("REDIS_URL", "redis://localhost:6379/0")],
+            "hosts": [REDIS_URL],
         },
     }
 }

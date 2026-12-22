@@ -1,0 +1,233 @@
+"""Tests for CallLog model, Redis dedup ingest service, metrics aggregation, and APIs."""
+
+import redis
+from django.conf import settings
+from django.test import TestCase
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from apps.calls.models import CallDirection, CallLog
+from apps.calls.services import (
+    build_dedup_key,
+    get_call_metrics,
+    ingest_call,
+    list_recent_calls,
+)
+from apps.common.exceptions import ValidationAppError
+from apps.leads.models import LeadPipeline
+from apps.leads.services import create_or_get_lead
+
+
+class _RedisCleanupMixin:
+    def _clear_dedup_keys(self) -> None:
+        client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+        for key in client.scan_iter(match="calls:dedup:*"):
+            client.delete(key)
+
+
+class CallMetricsAndIngestServiceTests(_RedisCleanupMixin, TestCase):
+    def setUp(self) -> None:
+        self._clear_dedup_keys()
+        self.lead, _ = create_or_get_lead(
+            phone="9876543210",
+            full_name="Aarav Sharma",
+            location="Jaipur",
+            pipeline=LeadPipeline.WEBINAR,
+            assigned_rep="Priya Nair",
+        )
+
+    def tearDown(self) -> None:
+        self._clear_dedup_keys()
+
+    def test_composite_index_exists(self) -> None:
+        index_fields = [idx.fields for idx in CallLog._meta.indexes]
+        self.assertIn(["phone", "created_at"], index_fields)
+
+    def test_metrics_aggregation_empty_and_populated(self) -> None:
+        empty_metrics = get_call_metrics("098765 43210")
+        self.assertEqual(empty_metrics["inbound_count"], 0)
+        self.assertEqual(empty_metrics["outbound_count"], 0)
+        self.assertIsNone(empty_metrics["last_call_at"])
+        self.assertEqual(empty_metrics["last_handled_by"], "")
+
+        CallLog.objects.create(
+            lead=self.lead,
+            phone="+919876543210",
+            direction=CallDirection.INBOUND,
+            handled_by="Priya Nair",
+            duration_sec=45,
+        )
+        CallLog.objects.create(
+            lead=self.lead,
+            phone="+919876543210",
+            direction=CallDirection.OUTBOUND,
+            handled_by="Rohan Kulkarni",
+            duration_sec=120,
+        )
+        last_call = CallLog.objects.create(
+            lead=self.lead,
+            phone="+919876543210",
+            direction=CallDirection.INBOUND,
+            handled_by="Neha Kapoor",
+            duration_sec=30,
+        )
+
+        metrics = get_call_metrics("919876543210")
+        self.assertEqual(metrics["inbound_count"], 2)
+        self.assertEqual(metrics["outbound_count"], 1)
+        self.assertEqual(metrics["last_call_at"], last_call.created_at)
+        self.assertEqual(metrics["last_handled_by"], "Neha Kapoor")
+
+    def test_ingest_call_deduplicates_rapid_duplicate_webhook_in_redis(self) -> None:
+        first = ingest_call(
+            phone="098765-43210",
+            direction=CallDirection.INBOUND,
+            handled_by="Priya Nair",
+            duration_sec=60,
+        )
+        self.assertTrue(first["is_new"])
+        self.assertEqual(first["phone"], "+919876543210")
+        self.assertEqual(first["lead"].id, self.lead.id)
+        self.assertEqual(first["metrics"]["inbound_count"], 1)
+        self.assertEqual(CallLog.objects.count(), 1)
+
+        # Rapid duplicate hit with differently formatted phone and same rep.
+        duplicate = ingest_call(
+            phone="+91 98765 43210",
+            direction=CallDirection.INBOUND,
+            handled_by="priya nair",
+            duration_sec=60,
+        )
+        self.assertFalse(duplicate["is_new"])
+        self.assertEqual(duplicate["call"].id, first["call"].id)
+        self.assertEqual(duplicate["metrics"]["inbound_count"], 1)
+        self.assertEqual(CallLog.objects.count(), 1)
+
+        # Verify TTL is actually set on the Redis key.
+        client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+        key = build_dedup_key("+919876543210", CallDirection.INBOUND, "Priya Nair")
+        ttl = client.ttl(key)
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, settings.CALL_DEDUP_TTL_SECONDS)
+
+        # Different rep or different direction is allowed immediately.
+        diff_rep = ingest_call(
+            phone="9876543210",
+            direction=CallDirection.INBOUND,
+            handled_by="Rohan Kulkarni",
+        )
+        outbound = ingest_call(
+            phone="9876543210",
+            direction=CallDirection.OUTBOUND,
+            handled_by="Priya Nair",
+        )
+        self.assertTrue(diff_rep["is_new"])
+        self.assertTrue(outbound["is_new"])
+        self.assertEqual(CallLog.objects.count(), 3)
+        self.assertEqual(outbound["metrics"]["inbound_count"], 2)
+        self.assertEqual(outbound["metrics"]["outbound_count"], 1)
+
+    def test_ingest_call_unknown_phone_and_validation(self) -> None:
+        result = ingest_call(
+            phone="9999900001",
+            direction=CallDirection.INBOUND,
+            handled_by="Amit Deshmukh",
+        )
+        self.assertTrue(result["is_new"])
+        self.assertIsNone(result["lead"])
+        self.assertIsNone(result["call"].lead)
+
+        with self.assertRaises(ValidationAppError):
+            ingest_call(phone="bad", direction=CallDirection.INBOUND)
+        with self.assertRaises(ValidationAppError):
+            ingest_call(phone="9876543210", direction="SIDEWAYS")
+        with self.assertRaises(ValidationAppError):
+            ingest_call(phone="9876543210", direction=CallDirection.INBOUND, duration_sec=-5)
+
+    def test_list_recent_calls_filters(self) -> None:
+        ingest_call(phone="9876543210", direction=CallDirection.INBOUND, handled_by="Rep A")
+        ingest_call(phone="9811122334", direction=CallDirection.OUTBOUND, handled_by="Rep B")
+
+        self.assertEqual(len(list_recent_calls(limit=1)), 1)
+        self.assertEqual(
+            list(list_recent_calls(direction=CallDirection.OUTBOUND).values_list("phone", flat=True)),
+            ["+919811122334"],
+        )
+        self.assertEqual(
+            list(list_recent_calls(phone="098765-43210").values_list("phone", flat=True)),
+            ["+919876543210"],
+        )
+
+
+class CallsAPITests(_RedisCleanupMixin, APITestCase):
+    def setUp(self) -> None:
+        self._clear_dedup_keys()
+        self.webhook_url = reverse("calls:incoming-call-webhook")
+        self.outbound_url = reverse("calls:outbound-call-create")
+        self.recent_url = reverse("calls:recent-calls-list")
+        self.lead, _ = create_or_get_lead(
+            phone="9876543210",
+            full_name="Aarav Sharma",
+            location="Jaipur",
+            pipeline=LeadPipeline.META_ADS,
+            assigned_rep="Priya Nair",
+        )
+
+    def tearDown(self) -> None:
+        self._clear_dedup_keys()
+
+    def test_incoming_webhook_creates_and_deduplicates(self) -> None:
+        payload = {"phone": "098765-43210", "handled_by": "Priya Nair", "duration_sec": 35}
+        r1 = self.client.post(self.webhook_url, payload, format="json")
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(r1.data["is_new"])
+        self.assertEqual(r1.data["lead"]["id"], self.lead.id)
+        self.assertEqual(r1.data["metrics"]["inbound_count"], 1)
+        self.assertEqual(r1.data["metrics"]["outbound_count"], 0)
+        self.assertEqual(r1.data["metrics"]["last_handled_by"], "Priya Nair")
+
+        r2 = self.client.post(
+            self.webhook_url,
+            {"phone": "+91 98765 43210", "handled_by": "Priya Nair"},
+            format="json",
+        )
+        self.assertEqual(r2.status_code, status.HTTP_200_OK)
+        self.assertFalse(r2.data["is_new"])
+        self.assertEqual(r2.data["call"]["id"], r1.data["call"]["id"])
+        self.assertEqual(CallLog.objects.count(), 1)
+
+    def test_outbound_call_and_recent_calls_endpoints(self) -> None:
+        r_in = self.client.post(
+            self.webhook_url,
+            {"phone": "9876543210", "handled_by": "Priya Nair"},
+            format="json",
+        )
+        self.assertEqual(r_in.status_code, status.HTTP_201_CREATED)
+
+        r_out = self.client.post(
+            self.outbound_url,
+            {"phone": "+91 98765 43210", "handled_by": "Priya Nair", "duration_sec": 95},
+            format="json",
+        )
+        self.assertEqual(r_out.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(r_out.data["is_new"])
+        self.assertEqual(r_out.data["metrics"]["inbound_count"], 1)
+        self.assertEqual(r_out.data["metrics"]["outbound_count"], 1)
+        self.assertEqual(r_out.data["call"]["duration_sec"], 95)
+
+        recent = self.client.get(self.recent_url, {"limit": 10})
+        self.assertEqual(recent.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(recent.data), 2)
+        self.assertEqual(recent.data[0]["direction"], CallDirection.OUTBOUND)
+        self.assertEqual(recent.data[0]["lead_name"], "Aarav Sharma")
+
+        bad_limit = self.client.get(self.recent_url, {"limit": "abc"})
+        self.assertEqual(bad_limit.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(bad_limit.data["error"]["code"], "invalid_limit")
+
+    def test_invalid_phone_returns_structured_400(self) -> None:
+        resp = self.client.post(self.webhook_url, {"phone": "invalid"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("error", resp.data)
+        self.assertIn("phone", resp.data["error"]["details"])
