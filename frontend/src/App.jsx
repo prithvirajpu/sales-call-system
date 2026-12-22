@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Moon,
   Phone,
-  PhoneIncoming,
   RefreshCw,
   Search,
   Sun,
@@ -12,13 +11,10 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import {
-  fetchRecentCalls,
-  logOutboundCall,
-  triggerIncomingCallWebhook,
-} from "./api/client.js";
+import { fetchRecentCalls, logOutboundCall } from "./api/client.js";
 import QuickCreateLeadModal from "./features/leads/QuickCreateLeadModal.jsx";
 import CallPopupOverlay from "./features/screenpop/CallPopupOverlay.jsx";
+import CallSimulatorBar from "./features/simulator/CallSimulatorBar.jsx";
 import { useCallSocket } from "./hooks/useCallSocket.js";
 import { formatDuration, formatTimestamp } from "./services/format.js";
 
@@ -73,13 +69,6 @@ export default function App() {
 
   const [createModalPhone, setCreateModalPhone] = useState("");
   const [createModalOpen, setCreateModalOpen] = useState(false);
-
-  const [showSimulator, setShowSimulator] = useState(false);
-  const [simPhone, setSimPhone] = useState("+91 98765 43210");
-  const [simRep, setSimRep] = useState("Priya Nair");
-  const [simDuration, setSimDuration] = useState("45");
-  const [simBusy, setSimBusy] = useState(false);
-  const [simFeedback, setSimFeedback] = useState("");
 
   useEffect(() => {
     const isDark = theme === "dark";
@@ -148,6 +137,20 @@ export default function App() {
     [loadRecentCalls]
   );
 
+  const handleOutboundResult = useCallback(
+    async (result) => {
+      setPopups((prev) =>
+        prev.map((item) =>
+          item.phone === result.phone
+            ? { ...item, metrics: result.metrics, lead: result.lead ?? item.lead }
+            : item
+        )
+      );
+      await loadRecentCalls({ silent: true });
+    },
+    [loadRecentCalls]
+  );
+
   const handleLogOutbound = useCallback(
     async (phone, handledBy = "") => {
       setApiError("");
@@ -157,43 +160,18 @@ export default function App() {
           handled_by: handledBy || "Console Rep",
           duration_sec: 0,
         });
-        setPopups((prev) =>
-          prev.map((item) =>
-            item.phone === result.phone
-              ? { ...item, metrics: result.metrics, lead: result.lead ?? item.lead }
-              : item
-          )
-        );
-        await loadRecentCalls({ silent: true });
+        await handleOutboundResult(result);
       } catch (err) {
         setApiError(err.message || "Failed to log outbound call.");
       }
     },
-    [loadRecentCalls]
+    [handleOutboundResult]
   );
 
-  const handleSimulateWebhook = async (event) => {
-    event.preventDefault();
-    setSimBusy(true);
-    setSimFeedback("");
-    try {
-      const result = await triggerIncomingCallWebhook({
-        phone: simPhone,
-        handled_by: simRep,
-        duration_sec: Number.parseInt(simDuration, 10) || 0,
-      });
-      setSimFeedback(
-        result.is_new
-          ? `Sent incoming call for ${result.phone}.`
-          : `Deduplicated repeat hit for ${result.phone}.`
-      );
-      await loadRecentCalls({ silent: true });
-    } catch (err) {
-      setSimFeedback(err?.details?.phone?.[0] || err.message || "Webhook failed.");
-    } finally {
-      setSimBusy(false);
-    }
-  };
+  const handleCallSimulated = useCallback(
+    () => loadRecentCalls({ silent: true }),
+    [loadRecentCalls]
+  );
 
   const filteredCalls = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -254,18 +232,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
-                setShowSimulator((v) => !v);
-                setSimFeedback("");
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-            >
-              <PhoneIncoming className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Simulate Call</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => loadRecentCalls()}
               title="Refresh recent calls"
               aria-label="Refresh recent calls"
@@ -288,61 +254,10 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-6 py-8">
-        {showSimulator && (
-          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-xs font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
-                  Incoming Webhook Simulator
-                </h2>
-                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                  Triggers <code className="font-mono">POST /api/webhooks/incoming-call/</code> and broadcasts over WebSocket.
-                </p>
-              </div>
-              {simFeedback && (
-                <span className="font-mono text-xs text-zinc-600 dark:text-zinc-300">
-                  {simFeedback}
-                </span>
-              )}
-            </div>
-            <form
-              onSubmit={handleSimulateWebhook}
-              className="grid grid-cols-1 gap-3 sm:grid-cols-4"
-            >
-              <input
-                type="text"
-                required
-                value={simPhone}
-                onChange={(e) => setSimPhone(e.target.value)}
-                placeholder="+91 98765 43210"
-                className="rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 tabular-nums focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-              <input
-                type="text"
-                value={simRep}
-                onChange={(e) => setSimRep(e.target.value)}
-                placeholder="Handled by rep"
-                className="rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-              <input
-                type="number"
-                min="0"
-                value={simDuration}
-                onChange={(e) => setSimDuration(e.target.value)}
-                placeholder="Duration (sec)"
-                className="rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 tabular-nums focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-              <button
-                type="submit"
-                disabled={simBusy}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300"
-              >
-                <PhoneIncoming className="h-3.5 w-3.5" />
-                {simBusy ? "Triggering..." : "Trigger Call"}
-              </button>
-            </form>
-          </section>
-        )}
+        <CallSimulatorBar
+          onCallSimulated={handleCallSimulated}
+          onOutboundLogged={handleOutboundResult}
+        />
 
         <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
           {[
