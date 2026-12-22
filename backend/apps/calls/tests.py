@@ -226,6 +226,29 @@ class CallsAPITests(_RedisCleanupMixin, APITestCase):
         self.assertEqual(bad_limit.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(bad_limit.data["error"]["code"], "invalid_limit")
 
+    def test_incoming_webhook_unknown_caller_returns_null_lead_and_metrics(self) -> None:
+        resp = self.client.post(
+            self.webhook_url,
+            {"phone": "+91 90000 12345", "handled_by": "Rohan Kulkarni", "duration_sec": 20},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp.data["is_new"])
+        self.assertEqual(resp.data["phone"], "+919000012345")
+        self.assertIsNone(resp.data["lead"])
+        self.assertEqual(resp.data["call"]["lead"], None)
+        self.assertEqual(resp.data["call"]["lead_name"], None)
+        self.assertEqual(resp.data["metrics"]["inbound_count"], 1)
+        self.assertEqual(resp.data["metrics"]["outbound_count"], 0)
+        self.assertEqual(resp.data["metrics"]["last_handled_by"], "Rohan Kulkarni")
+        self.assertIsNotNone(resp.data["metrics"]["last_call_at"])
+
+        recent = self.client.get(self.recent_url, {"phone": "090000-12345"})
+        self.assertEqual(recent.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(recent.data), 1)
+        self.assertIsNone(recent.data[0]["lead"])
+        self.assertIsNone(recent.data[0]["lead_name"])
+
     def test_invalid_phone_returns_structured_400(self) -> None:
         resp = self.client.post(self.webhook_url, {"phone": "invalid"}, format="json")
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
