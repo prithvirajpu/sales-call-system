@@ -146,3 +146,7 @@ npm run build
 ```
 
 Backend tests exercise live PostgreSQL (test database) and live Redis (`SET NX` deduplication, TTL verification, and `RedisChannelLayer` pub/sub round-trips).
+
+## 👨‍💻 Author
+
+**Prithviraj P U**
